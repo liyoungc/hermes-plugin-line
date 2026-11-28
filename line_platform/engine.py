@@ -732,8 +732,14 @@ class Engine:
         return next(iter(self.accounts.values()))
 
     async def send_text(
-        self, chat_id: str, content: str, *, account_id: Optional[str] = None, use_reply_token: bool = True
+        self, chat_id: str, content: str, *, account_id: Optional[str] = None, use_reply_token: bool = True,
+        answering: Optional[str] = None,
     ) -> SendOutcome:
+        """Send text to a chat. ``answering`` names the member this answers;
+        when omitted it is the last member who spoke in the chat. Queued
+        (Muse) answers pass it explicitly, because by the time they arrive
+        someone else may have spoken, and a follow-up from that person would
+        otherwise wake the bot."""
         account = self.account_for_chat(chat_id, account_id)
         aid = account.account_id
         group = account.group(chat_id)
@@ -765,7 +771,7 @@ class Engine:
             logger.error("[line_platform] send failed: %s", exc)
             return SendOutcome(False, method="+".join(methods), error=str(exc))
         finally:
-            answering = self._answering.get((aid, chat_id))
+            answering = answering or self._answering.get((aid, chat_id))
             chat_type = "dm" if chat_id.startswith("U") else "group"
             delivered = len(sent) if sent else (len(chunks) if methods else 0)
             for index, chunk in enumerate(chunks[:delivered]):
