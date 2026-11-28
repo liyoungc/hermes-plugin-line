@@ -53,8 +53,10 @@ def redact(text: str) -> str:
 
 _QUESTION = re.compile(
     r"[?？]\s*$|嗎|呢[?？]?\s*$|幾點|幾號|幾樓|什麼|甚麼|哪裡|哪個|哪一|哪些|怎麼|如何|是否|有沒有|可不可以|能不能|"
-    r"要不要|多少|多久|誰|何時|\b(?:when|what|where|which|who|whose|how|why|can|could|do|does|did|is|are|"
-    r"will|would|should)\b",
+    r"要不要|多少|多久|誰|何時|\b(?:when|what|where|which|who|whose|how|why)\b|"
+    # Auxiliaries only open a question at the start of a sentence; mid-sentence
+    # ("he is designed to…") they are ordinary statements.
+    r"(?:^|[.!?。！？\n]\s*)(?:can|could|do|does|did|is|are|will|would|should)\b",
     re.IGNORECASE,
 )
 _RECALL = re.compile(

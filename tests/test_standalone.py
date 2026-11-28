@@ -181,8 +181,8 @@ def test_muse_queue_and_local_api(tmp_path):
         await feed(service, group_event("訂位編號 ABX12345，10:30 大廳集合", user=BOB))
         await feed(service, group_event("巧可 登船日是哪天？"))
         assert model.calls == []  # Muse answers, not the model
-        # The free reply token is spent on a short acknowledgement.
-        assert service.fake.replies[-1][1] == ["收到，我查一下再回覆。"]
+        # No canned "please wait" by default; the group just gets the answer.
+        assert service.fake.replies == []
         async with TestClient(TestServer(service.api_app())) as client:
             assert (await client.get("/api/v1/groups")).status == 401
             assert (await client.get("/api/v1/groups", headers={"Authorization": "Bearer nope"})).status == 401
@@ -204,14 +204,14 @@ def test_muse_queue_and_local_api(tmp_path):
             assert claim.status == 200
             assert (await client.post(f"/api/v1/turns/{turn['id']}/claim", headers=AUTH)).status == 409
             reply = await client.post(f"/api/v1/turns/{turn['id']}/reply", json={"text": "2/14 登船"}, headers=AUTH)
-            assert (await reply.json()) == {"ok": True, "method": "push"}
-            assert service.fake.texts_to(GROUP_A) == ["2/14 登船"]
+            assert (await reply.json()) == {"ok": True, "method": "reply"}  # unused reply token is still free
+            assert service.fake.replies[-1][1] == ["2/14 登船"]
             again = await client.post(f"/api/v1/turns/{turn['id']}/reply", json={"text": "再一次"}, headers=AUTH)
             assert again.status == 409
 
             # History: redacted by default, raw on request, scoped to one group.
             msgs = (await (await client.get("/api/v1/messages", params={"group": "disney"}, headers=AUTH)).json())["messages"]
-            assert [m["speaker"] for m in msgs] == ["Bob", "阿嬤", "巧可", "巧可"]
+            assert [m["speaker"] for m in msgs] == ["Bob", "阿嬤", "巧可"]
             assert "ABX12345" not in msgs[0]["text"] and "10:30" in msgs[0]["text"]
             raw = await client.get("/api/v1/messages", params={"group": "disney", "redact": "0"}, headers=AUTH)
             assert "ABX12345" in (await raw.json())["messages"][0]["text"]
@@ -231,6 +231,41 @@ def test_muse_queue_and_local_api(tmp_path):
     run(scenario())
     assert store.get_turn(1)["status"] == "answered"
     store.close()
+
+
+def test_muse_answer_does_not_make_the_next_speaker_a_follow_up(tmp_path):
+    """A Muse answer arrives minutes later. It belongs to whoever asked, so a
+    remark from someone else who spoke in between must not wake the bot."""
+    service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
+    store = service.engine.store
+
+    async def scenario():
+        await feed(service, group_event("巧可 登船日是哪天？", user=ALICE))
+        await feed(service, group_event("巧可 晚餐幾點？", user=BOB))
+        async with TestClient(TestServer(service.api_app())) as client:
+            reply = await client.post("/api/v1/turns/1/reply", json={"text": "2/14 登船"}, headers=AUTH)
+            assert (await reply.json())["ok"] is True
+        assert store.last_outbound("default", GROUP_A).user_id == ALICE
+        # Bob's question-shaped remark right after Alice's answer stays quiet;
+        # only his own explicit question (turn 2) is waiting.
+        later = group_event("那 Weidi 什麼時候到", user=BOB)
+        later["timestamp"] = store.last_outbound("default", GROUP_A).ts_ms + 5_000
+        await feed(service, later)
+
+    run(scenario())
+    assert [t["id"] for t in store.list_turns("pending")] == [2]
+    store.close()
+
+
+def test_mid_sentence_auxiliary_is_not_a_question():
+    from line_platform.context import is_question
+
+    assert not is_question("@偉迪-Weidi he is designed to answer bilingually already!")
+    assert not is_question("I think we can meet at 10")
+    assert is_question("Is dinner at 8:15")
+    assert is_question("ok. Do we need passports")
+    assert is_question("what time is boarding")
+    assert is_question("幾點集合")
 
 
 def test_stale_muse_turns_expire(tmp_path):
@@ -297,14 +332,14 @@ def test_muse_binds_its_side_chat_through_the_api(tmp_path):
     service.engine.store.close()
 
 
-def test_muse_ack_can_be_disabled(tmp_path):
+def test_muse_ack_is_opt_in(tmp_path):
     config = base_extra(backend="muse")
-    config["muse"] = {"ack_text": ""}
+    config["muse"] = {"ack_text": "收到，我查一下再回覆。"}
     service = Service(config, store=Store(tmp_path / "data" / "line.db"))
     service.fake = FakeClient()
     service.engine.clients = {"default": service.fake}
     service.engine.store.register_member("default", GROUP_A, ALICE, local_name="阿嬤", role="奶奶")
     run(feed(service, group_event("巧可 登船日是哪天？")))
-    assert service.fake.replies == [] and service.fake.pushes == []
+    assert service.fake.replies[-1][1] == ["收到，我查一下再回覆。"]
     assert service.engine.store.get_turn(1)["status"] == "pending"
     service.engine.store.close()

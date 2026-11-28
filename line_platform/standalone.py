@@ -116,10 +116,10 @@ class Service:
         self.muse_notify_url = _resolve_env(muse.get("notify_url"))
         self.muse_notify_token = _resolve_env(muse.get("notify_token"))
         self.turn_ttl_s = int(muse.get("turn_ttl_s") or 900)
-        # Muse usually needs longer than the reply token lives, so the free
-        # reply is spent on a short acknowledgement. Empty string disables it.
-        ack = muse.get("ack_text")
-        self.muse_ack_text = "收到，我查一下再回覆。" if ack is None else str(ack).strip()
+        # Optional placeholder sent while Muse works. Off by default: the
+        # group found a canned "please wait" noisy, and LINE offers bots no
+        # reaction or group typing indicator to use instead.
+        self.muse_ack_text = str(muse.get("ack_text") or "").strip()
         self.owner_label = str(config.get("owner_label") or "禮揚")
         self.accounts: list[LineAccount] = accounts_from_extra(config)
         self.completion = completion
@@ -350,7 +350,9 @@ class Service:
                 raise web.HTTPBadRequest(text="text is required")
             if row["status"] not in {"pending", "claimed"}:
                 return web.json_response({"error": f"turn is {row['status']}"}, status=409)
-            outcome = await self.engine.send_text(row["group_id"], text, account_id=row["account_id"])
+            outcome = await self.engine.send_text(
+                row["group_id"], text, account_id=row["account_id"], answering=row.get("user_id")
+            )
             if not outcome.ok:
                 return web.json_response({"error": outcome.error}, status=502)
             store.finish_turn(turn_id, text)
