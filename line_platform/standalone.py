@@ -158,7 +158,9 @@ class Service:
         except Exception as exc:
             logger.error("[line_platform] llm backend failed group=%s: %s", turn.group.name, exc)
             answer = FAILURE_REPLY.format(owner=self.owner_label)
-        await self.engine.send_text(turn.chat_id, answer, account_id=aid)
+        await self.engine.send_text(
+            turn.chat_id, answer, account_id=aid, quote_token=self.engine.store.quote_token(turn.seq)
+        )
 
     async def _queue_for_muse(self, turn: Turn) -> None:
         assert turn.group is not None and turn.context is not None
@@ -351,7 +353,8 @@ class Service:
             if row["status"] not in {"pending", "claimed"}:
                 return web.json_response({"error": f"turn is {row['status']}"}, status=409)
             outcome = await self.engine.send_text(
-                row["group_id"], text, account_id=row["account_id"], answering=row.get("user_id")
+                row["group_id"], text, account_id=row["account_id"], answering=row.get("user_id"),
+                quote_token=store.quote_token(row.get("seq")),
             )
             if not outcome.ok:
                 return web.json_response({"error": outcome.error}, status=502)

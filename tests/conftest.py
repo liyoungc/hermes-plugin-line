@@ -107,6 +107,8 @@ class FakeClient:
         self.replies = []  # (token, [text, ...])
         self.pushes = []  # (to, [text, ...])
         self.reply_error = None  # HTTP status to fail replies with
+        self.quote_error = None  # HTTP status to fail pushes that carry a quoteToken
+        self.raw = []  # every message object sent, in order
         self.names = {}
         self._n = 0
 
@@ -120,10 +122,14 @@ class FakeClient:
     async def reply_message(self, token, messages):
         if self.reply_error:
             raise LineApiError("reply", self.reply_error)
+        self.raw += messages
         self.replies.append((token, [m["text"] for m in messages]))
         return self._sent(messages)
 
     async def push_message(self, to, messages):
+        if self.quote_error and any("quoteToken" in m for m in messages):
+            raise LineApiError("push", self.quote_error)
+        self.raw += messages
         self.pushes.append((to, [m["text"] for m in messages]))
         return self._sent(messages)
 

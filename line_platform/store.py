@@ -386,6 +386,20 @@ class Store:
         )
         return rows[0] if rows else None
 
+    def quote_token(self, seq: Optional[int]) -> Optional[str]:
+        """The quoteToken LINE sent with an inbound message, if any."""
+        if seq is None:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT raw_json FROM events WHERE seq=?", (int(seq),)).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            token = (json.loads(row[0]).get("message") or {}).get("quoteToken")
+        except (ValueError, AttributeError):
+            return None
+        return str(token) if token else None
+
     def last_outbound(self, account_id: str, chat_id: str) -> Optional[EventRow]:
         rows = self._rows(
             f"SELECT {_EVENT_COLS} FROM events WHERE account_id=? AND chat_id=? AND direction='out'"
