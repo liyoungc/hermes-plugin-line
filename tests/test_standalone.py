@@ -268,6 +268,34 @@ def test_mid_sentence_auxiliary_is_not_a_question():
     assert is_question("幾點集合")
 
 
+def test_answers_quote_the_question(tmp_path):
+    """Both backends quote the message they answer, and an answer still goes
+    out when LINE refuses the quote."""
+    service = make_service(tmp_path, StubModel(), backend="llm")
+    event = group_event("巧可 登船日是哪天？")
+    event["message"]["quoteToken"] = "q-llm"
+    run(feed(service, event))
+    assert service.fake.raw[-1]["quoteToken"] == "q-llm"
+    service.engine.store.close()
+
+    muse = make_service(tmp_path / "m", None, backend="muse", muse_chat="side-1")
+    muse.fake.quote_error = 400
+    asked = group_event("巧可 晚餐幾點？")
+    asked["message"]["quoteToken"] = "q-muse"
+
+    async def scenario():
+        await feed(muse, asked)
+        muse.engine._reply_tokens.clear()  # Muse answers after the reply token expired
+        async with TestClient(TestServer(muse.api_app())) as client:
+            reply = await client.post("/api/v1/turns/1/reply", json={"text": "8:15"}, headers=AUTH)
+            assert (await reply.json()) == {"ok": True, "method": "push"}
+
+    run(scenario())
+    assert muse.engine.store.quote_token(muse.engine.store.get_turn(1)["seq"]) == "q-muse"
+    assert muse.fake.texts_to(GROUP_A) == ["8:15"] and "quoteToken" not in muse.fake.raw[-1]
+    muse.engine.store.close()
+
+
 def test_stale_muse_turns_expire(tmp_path):
     service = make_service(tmp_path, None, backend="muse")
     service.turn_ttl_s = 0

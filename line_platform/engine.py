@@ -733,13 +733,15 @@ class Engine:
 
     async def send_text(
         self, chat_id: str, content: str, *, account_id: Optional[str] = None, use_reply_token: bool = True,
-        answering: Optional[str] = None,
+        answering: Optional[str] = None, quote_token: Optional[str] = None,
     ) -> SendOutcome:
         """Send text to a chat. ``answering`` names the member this answers;
         when omitted it is the last member who spoke in the chat. Queued
         (Muse) answers pass it explicitly, because by the time they arrive
         someone else may have spoken, and a follow-up from that person would
-        otherwise wake the bot."""
+        otherwise wake the bot. ``quote_token`` makes the first message quote
+        the question it answers; if LINE refuses the token the answer is sent
+        without the quote."""
         account = self.account_for_chat(chat_id, account_id)
         aid = account.account_id
         group = account.group(chat_id)
@@ -751,6 +753,8 @@ class Engine:
             return SendOutcome(True)
         client = self._client(aid)
         messages = [{"type": "text", "text": chunk} for chunk in chunks]
+        if quote_token:
+            messages[0]["quoteToken"] = quote_token
         sent: list[dict[str, Any]] = []
         methods: list[str] = []
         try:
@@ -764,7 +768,15 @@ class Engine:
                 except LineApiError as exc:
                     logger.info("[line_platform] reply token rejected (%s); falling back to push", exc.status)
             for start in range(0, len(rest), MAX_MESSAGES_PER_CALL):
-                sent += await client.push_message(chat_id, rest[start:start + MAX_MESSAGES_PER_CALL])
+                batch = rest[start:start + MAX_MESSAGES_PER_CALL]
+                try:
+                    sent += await client.push_message(chat_id, batch)
+                except LineApiError as exc:
+                    if sent or "quoteToken" not in batch[0]:
+                        raise
+                    logger.info("[line_platform] quote rejected (%s); sending without it", exc.status)
+                    batch = [{k: v for k, v in m.items() if k != "quoteToken"} for m in batch]
+                    sent += await client.push_message(chat_id, batch)
                 if "push" not in methods:
                     methods.append("push")
         except Exception as exc:
