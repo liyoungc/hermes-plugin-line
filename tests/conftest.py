@@ -109,6 +109,7 @@ class FakeClient:
         self.reply_error = None  # HTTP status to fail replies with
         self.quote_error = None  # HTTP status to fail pushes that carry a quoteToken
         self.raw = []  # every message object sent, in order
+        self.image_error = None  # HTTP status to fail image pushes with
         self.names = {}
         self._n = 0
 
@@ -129,8 +130,10 @@ class FakeClient:
     async def push_message(self, to, messages):
         if self.quote_error and any("quoteToken" in m for m in messages):
             raise LineApiError("push", self.quote_error)
+        if self.image_error and any(m["type"] == "image" for m in messages):
+            raise LineApiError("push", self.image_error)
         self.raw += messages
-        self.pushes.append((to, [m["text"] for m in messages]))
+        self.pushes.append((to, [m.get("text") or f"[image] {m.get('originalContentUrl')}" for m in messages]))
         return self._sent(messages)
 
     async def get_user_profile(self, user_id):

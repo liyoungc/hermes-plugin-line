@@ -64,6 +64,20 @@ HELP_TEXT = """\
 /journal stats"""
 
 
+IMAGE_URL_MAX = 2000  # LINE's limit for originalContentUrl / previewImageUrl
+
+
+def image_url_problem(url: Optional[str]) -> Optional[str]:
+    """Why LINE would refuse this image URL, or None when it looks usable."""
+    if not url or not isinstance(url, str):
+        return "image_url is required"
+    if not url.startswith("https://"):
+        return "image_url must be a public https URL (LINE fetches the image itself)"
+    if len(url) > IMAGE_URL_MAX or any(c.isspace() for c in url):
+        return "image_url must be at most 2000 characters with no spaces"
+    return None
+
+
 @dataclass
 class Turn:
     """One inbound message that should be answered."""
@@ -794,6 +808,38 @@ class Engine:
                 )
         logger.info("[line_platform] sent via %s account=%s chunks=%d", "+".join(methods), aid, len(chunks))
         return SendOutcome(True, method="+".join(methods))
+
+    async def send_image(
+        self, chat_id: str, image_url: str, *, preview_url: Optional[str] = None,
+        account_id: Optional[str] = None, answering: Optional[str] = None,
+    ) -> SendOutcome:
+        """Push one image. LINE only fetches images from a public https URL
+        (JPEG/PNG, original <=10 MB, preview <=1 MB); it has no upload
+        endpoint, so hosting the file is the caller's job."""
+        problem = image_url_problem(image_url) or (image_url_problem(preview_url) if preview_url else None)
+        if problem:
+            return SendOutcome(False, error=problem)
+        account = self.account_for_chat(chat_id, account_id)
+        aid = account.account_id
+        group = account.group(chat_id)
+        if group is not None and group.mode == "shadow":
+            logger.warning("[line_platform] refused to send into shadow-mode group %s", group.name)
+            return SendOutcome(False, error="group is in shadow mode")
+        message = {"type": "image", "originalContentUrl": image_url, "previewImageUrl": preview_url or image_url}
+        try:
+            sent = await self._client(aid).push_message(chat_id, [message])
+        except Exception as exc:
+            logger.error("[line_platform] image send failed: %s", exc)
+            return SendOutcome(False, method="push", error=str(exc))
+        meta = sent[0] if sent else {}
+        self.store.record_event(
+            account_id=aid, chat_type="dm" if chat_id.startswith("U") else "group", chat_id=chat_id,
+            user_id=answering or self._answering.get((aid, chat_id)), direction="out",
+            message_id=str(meta["id"]) if meta.get("id") else None, msg_type="image", text="",
+            media_ref=image_url,
+        )
+        logger.info("[line_platform] sent image via push account=%s", aid)
+        return SendOutcome(True, method="push")
 
     # ------------------------------------------------------------------
     # Read-only access for other tools (nightly review, Muse)
