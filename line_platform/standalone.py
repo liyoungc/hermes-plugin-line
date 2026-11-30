@@ -36,7 +36,7 @@ from aiohttp import web
 from .client import LINE_SIGNATURE_HEADER, verify_signature
 from .config import DEFAULT_PORT, LineAccount, accounts_from_extra
 from .context import Speakers, redact
-from .engine import Engine, Turn
+from .engine import Engine, Turn, image_url_problem
 from .store import EventRow, Store, default_data_dir
 
 logger = logging.getLogger("line_platform.standalone")
@@ -95,6 +95,24 @@ def _resolve_env(value: Any) -> str:
     if text.startswith("env:"):
         return os.getenv(text[4:].strip(), "").strip()
     return text
+
+
+def _message_fields(body: Any) -> tuple[str, Optional[str], Optional[str]]:
+    """text / image_url / preview_url from an API body; 400 when unusable."""
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="JSON object required")
+    text = str(body.get("text") or "").strip()
+    image_url = str(body.get("image_url") or "").strip() or None
+    preview_url = str(body.get("preview_url") or "").strip() or None
+    if not text and not image_url:
+        raise web.HTTPBadRequest(text="text or image_url is required")
+    if preview_url and not image_url:
+        raise web.HTTPBadRequest(text="preview_url needs image_url")
+    for url in (image_url, preview_url):
+        problem = image_url_problem(url) if url else None
+        if problem:
+            raise web.HTTPBadRequest(text=problem)
+    return text, image_url, preview_url
 
 
 class Service:
@@ -253,6 +271,8 @@ class Service:
                 "direction": row.direction,
                 "type": row.msg_type,
                 "text": redact(row.text) if redacted else row.text,
+                # Only images the bot sent carry a URL; inbound media_ref is a local path.
+                **({"image_url": row.media_ref} if row.direction == "out" and row.msg_type == "image" else {}),
             }
             for row in rows
         ]
@@ -344,34 +364,53 @@ class Service:
         async def reply(request: web.Request) -> web.Response:
             turn_id = int(request.match_info["turn_id"])
             body = await request.json()
-            text = str(body.get("text") or "").strip()
+            text, image_url, preview_url = _message_fields(body)
             row = store.get_turn(turn_id)
             if row is None:
                 raise web.HTTPNotFound(text="unknown turn")
-            if not text:
-                raise web.HTTPBadRequest(text="text is required")
             if row["status"] not in {"pending", "claimed"}:
                 return web.json_response({"error": f"turn is {row['status']}"}, status=409)
-            outcome = await self.engine.send_text(
-                row["group_id"], text, account_id=row["account_id"], answering=row.get("user_id"),
-                quote_token=store.quote_token(row.get("seq")),
-            )
-            if not outcome.ok:
-                return web.json_response({"error": outcome.error}, status=502)
-            store.finish_turn(turn_id, text)
-            return web.json_response({"ok": True, "method": outcome.method})
+            methods = []
+            if image_url:
+                outcome = await self.engine.send_image(
+                    row["group_id"], image_url, preview_url=preview_url, account_id=row["account_id"],
+                    answering=row.get("user_id"),
+                )
+                if not outcome.ok:
+                    return web.json_response({"error": outcome.error}, status=502)
+                methods.append(outcome.method)
+            if text:
+                outcome = await self.engine.send_text(
+                    row["group_id"], text, account_id=row["account_id"], answering=row.get("user_id"),
+                    quote_token=None if image_url else store.quote_token(row.get("seq")),
+                )
+                if not outcome.ok:
+                    if image_url:  # the image is already in the group; record what landed
+                        store.finish_turn(turn_id, None, image_url=image_url)
+                    return web.json_response({"error": outcome.error}, status=502)
+                methods.append(outcome.method)
+            store.finish_turn(turn_id, text or None, image_url=image_url)
+            return web.json_response({"ok": True, "method": "+".join(methods)})
 
         async def send(request: web.Request) -> web.Response:
             body = await request.json()
             account = self._account(request, body)
             group = self._group(account, body.get("group"))
-            text = str(body.get("text") or "").strip()
-            if not text:
-                raise web.HTTPBadRequest(text="text is required")
-            outcome = await self.engine.send_text(group.group_id, text, account_id=account.account_id)
-            if not outcome.ok:
-                return web.json_response({"error": outcome.error}, status=502)
-            return web.json_response({"ok": True, "method": outcome.method})
+            text, image_url, preview_url = _message_fields(body)
+            methods = []
+            if image_url:
+                outcome = await self.engine.send_image(
+                    group.group_id, image_url, preview_url=preview_url, account_id=account.account_id
+                )
+                if not outcome.ok:
+                    return web.json_response({"error": outcome.error}, status=502)
+                methods.append(outcome.method)
+            if text:  # with an image, the text follows it as a caption
+                outcome = await self.engine.send_text(group.group_id, text, account_id=account.account_id)
+                if not outcome.ok:
+                    return web.json_response({"error": outcome.error}, status=502)
+                methods.append(outcome.method)
+            return web.json_response({"ok": True, "method": "+".join(methods)})
 
         app = web.Application(middlewares=[auth], client_max_size=256 * 1024)
         app.router.add_get("/api/v1/groups", groups)

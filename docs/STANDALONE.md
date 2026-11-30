@@ -103,8 +103,10 @@ systemd 範例見 `examples/line-connector.service`。資料庫在 `$LINE_CONNEC
 | `GET /api/v1/summary?group=disney` | 滾動摘要 |
 | `GET /api/v1/turns[?muse_chat=<代號>]` | 等 Muse 回答的問題（含提示詞與上下文） |
 | `POST /api/v1/turns/{id}/claim` | 領取一題（避免重複回答） |
-| `POST /api/v1/turns/{id}/reply` `{"text": "..."}` | 回覆到原群組 |
-| `POST /api/v1/send` `{"group": "disney", "text": "..."}` | 主動發訊息 |
+| `POST /api/v1/turns/{id}/reply` `{"text": "...", "image_url": "https://..."}` | 回覆到原群組；可附圖（turn 紀錄的 `answer_image`） |
+| `POST /api/v1/send` `{"group": "disney", "text": "...", "image_url": "https://...", "preview_url": "https://..."}` | 主動發訊息或圖片 |
+
+圖片：`text` 與 `image_url` 至少要有一個；有圖時先送圖，`text` 當說明緊接在後。LINE 沒有上傳端點，只會自己去抓**公開 https 網址**（JPEG/PNG，原圖 ≤10 MB、預覽 ≤1 MB，網址 ≤2000 字），所以圖片要先放到公開位置；不是 https 回 400，LINE 拒收回 502。`preview_url` 省略時用原圖。`GET /api/v1/messages` 會列出巧可送出的圖片（`type: image`、`image_url`）。
 
 訊息預設會遮蔽敏感內容；加 `redact=0` 取得原文。
 接 Muse 的群組，題目帶的回答規則和 LLM 群組不同：Muse 可以用綁定的 Side Chat 本身的記憶與資料回答，定案事實與知識庫是補充並在衝突時優先；不提供金額、訂位編號、證件號碼、聯絡方式的規則不變。所以綁定的 Side Chat 裡只放適合全群組成員知道的內容。

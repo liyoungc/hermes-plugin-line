@@ -148,7 +148,8 @@ CREATE TABLE IF NOT EXISTS turns (
     status      TEXT NOT NULL DEFAULT 'pending',  -- pending | claimed | answered | expired
     created_ms  INTEGER NOT NULL,
     updated_ms  INTEGER NOT NULL,
-    answer      TEXT
+    answer      TEXT,
+    answer_image TEXT
 );
 CREATE INDEX IF NOT EXISTS turns_status ON turns(status, id);
 """
@@ -233,6 +234,10 @@ class Store:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self.fts_enabled = self._init_fts()
+        try:  # added after the first release; older databases lack it
+            self._conn.execute("ALTER TABLE turns ADD COLUMN answer_image TEXT")
+        except sqlite3.OperationalError:
+            pass
         self._conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
@@ -760,11 +765,14 @@ class Store:
             )
             return cur.rowcount == 1
 
-    def finish_turn(self, turn_id: int, answer: Optional[str], status: str = "answered") -> bool:
+    def finish_turn(
+        self, turn_id: int, answer: Optional[str], status: str = "answered", *, image_url: Optional[str] = None
+    ) -> bool:
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE turns SET status=?, answer=?, updated_ms=? WHERE id=? AND status IN ('pending','claimed')",
-                (status, answer, _now_ms(), int(turn_id)),
+                "UPDATE turns SET status=?, answer=?, answer_image=?, updated_ms=?"
+                " WHERE id=? AND status IN ('pending','claimed')",
+                (status, answer, image_url, _now_ms(), int(turn_id)),
             )
             return cur.rowcount == 1
 

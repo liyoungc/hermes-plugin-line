@@ -296,6 +296,66 @@ def test_answers_quote_the_question(tmp_path):
     muse.engine.store.close()
 
 
+IMG = "https://pics.example.com/magnet.png"
+
+
+def test_send_api_pushes_an_image_with_optional_caption(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
+
+    async def scenario():
+        async with TestClient(TestServer(service.api_app())) as client:
+            post = lambda body: client.post("/api/v1/send", json={"group": "disney", **body}, headers=AUTH)
+            ok = await post({"image_url": IMG, "text": "磁鐵設計圖"})
+            assert (await ok.json()) == {"ok": True, "method": "push+push"}
+            assert service.fake.raw[-2] == {"type": "image", "originalContentUrl": IMG, "previewImageUrl": IMG}
+            assert service.fake.raw[-1]["text"] == "磁鐵設計圖"
+            only = await post({"image_url": IMG, "preview_url": "https://pics.example.com/s.jpg"})
+            assert (await only.json())["method"] == "push"
+            assert service.fake.raw[-1]["previewImageUrl"] == "https://pics.example.com/s.jpg"
+
+            for bad in ({}, {"image_url": "http://pics.example.com/a.png"}, {"image_url": "/tmp/a.png"},
+                        {"text": "hi", "preview_url": IMG}, {"image_url": IMG + " x"}):
+                assert (await post(bad)).status == 400, bad
+
+            msgs = (await (await client.get("/api/v1/messages", params={"group": "disney"}, headers=AUTH)).json())["messages"]
+            images = [m for m in msgs if m["type"] == "image"]
+            assert len(images) == 2 and images[0]["image_url"] == IMG and images[0]["direction"] == "out"
+
+            service.fake.image_error = 400
+            failed = await post({"image_url": IMG, "text": "caption"})
+            assert failed.status == 502 and "400" in (await failed.json())["error"]
+            assert service.fake.raw[-1]["previewImageUrl"] == "https://pics.example.com/s.jpg"  # nothing more sent
+
+    run(scenario())
+    service.engine.store.close()
+
+
+def test_image_is_refused_in_shadow_groups(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", mode="shadow")
+    outcome = run(service.engine.send_image(GROUP_A, IMG))
+    assert not outcome.ok and outcome.error == "group is in shadow mode"
+    assert service.fake.raw == []
+    service.engine.store.close()
+
+
+def test_muse_reply_can_attach_an_image(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
+    store = service.engine.store
+
+    async def scenario():
+        await feed(service, group_event("巧可 磁鐵長什麼樣子？"))
+        service.engine._reply_tokens.clear()
+        async with TestClient(TestServer(service.api_app())) as client:
+            reply = await client.post("/api/v1/turns/1/reply", json={"image_url": IMG, "text": "這是設計圖"}, headers=AUTH)
+            assert (await reply.json()) == {"ok": True, "method": "push+push"}
+
+    run(scenario())
+    turn = store.get_turn(1)
+    assert turn["status"] == "answered" and turn["answer"] == "這是設計圖" and turn["answer_image"] == IMG
+    assert [m["type"] for m in service.fake.raw] == ["image", "text"]
+    store.close()
+
+
 def test_stale_muse_turns_expire(tmp_path):
     service = make_service(tmp_path, None, backend="muse")
     service.turn_ttl_s = 0
