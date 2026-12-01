@@ -36,7 +36,7 @@ from aiohttp import web
 from .client import LINE_SIGNATURE_HEADER, verify_signature
 from .config import DEFAULT_PORT, LineAccount, accounts_from_extra
 from .context import Speakers, redact
-from .engine import LINK_URL_MAX, Engine, Turn, media_url_problem
+from .engine import LINK_LABEL_MAX, LINK_URL_MAX, Engine, Turn, media_url_problem
 from .store import EventRow, Store, default_data_dir
 
 logger = logging.getLogger("line_platform.standalone")
@@ -144,9 +144,20 @@ def _message_fields(body: Any) -> tuple[str, Optional[dict[str, Any]]]:
         if not title:
             raise web.HTTPBadRequest(text="link_url needs link_title")
         media["title"] = title
-        if field("link_label"):
-            media["label"] = field("link_label")
+        label = field("link_label")
+        if label:
+            if len(label) > LINK_LABEL_MAX:
+                raise web.HTTPBadRequest(text=f"link_label must be at most {LINK_LABEL_MAX} characters")
+            media["label"] = label
     return text, media
+
+
+def _dry_run(body: Any, text: str, media: Optional[dict[str, Any]]) -> Optional[web.Response]:
+    """With ``"dry_run": true`` the request is fully checked but nothing is sent."""
+    if body.get("dry_run") is not True:
+        return None
+    would = ([media["kind"]] if media else []) + (["text"] if text else [])
+    return web.json_response({"ok": True, "dry_run": True, "would_send": would})
 
 
 _SENT_MEDIA = {"image", "video", "audio", "link"}
@@ -408,6 +419,9 @@ class Service:
                 raise web.HTTPNotFound(text="unknown turn")
             if row["status"] not in {"pending", "claimed"}:
                 return web.json_response({"error": f"turn is {row['status']}"}, status=409)
+            dry = _dry_run(body, text, media)
+            if dry is not None:
+                return dry
             methods = []
             if media:
                 outcome = await self.engine.send_media(
@@ -434,6 +448,9 @@ class Service:
             account = self._account(request, body)
             group = self._group(account, body.get("group"))
             text, media = _message_fields(body)
+            dry = _dry_run(body, text, media)
+            if dry is not None:
+                return dry
             methods = []
             if media:
                 outcome = await self.engine.send_media(group.group_id, media, account_id=account.account_id)

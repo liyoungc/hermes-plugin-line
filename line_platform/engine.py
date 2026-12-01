@@ -102,7 +102,7 @@ def link_message(url: str, title: str, label: str = "開啟") -> dict:
                 "type": "box", "layout": "vertical",
                 "contents": [{
                     "type": "button", "style": "primary",
-                    "action": {"type": "uri", "label": label[:LINK_LABEL_MAX], "uri": url},
+                    "action": {"type": "uri", "label": label, "uri": url},
                 }],
             },
         },
@@ -888,6 +888,8 @@ class Engine:
         title = (title or "").strip()
         if problem is None and not title:
             problem = "link_title is required"
+        if problem is None and label and len(label.strip()) > LINK_LABEL_MAX:
+            problem = f"link_label must be at most {LINK_LABEL_MAX} characters"
         if problem:
             return SendOutcome(False, error=problem)
         message = link_message(url, title, (label or "").strip() or "開啟")
