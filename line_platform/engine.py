@@ -65,17 +65,48 @@ HELP_TEXT = """\
 
 
 IMAGE_URL_MAX = 2000  # LINE's limit for originalContentUrl / previewImageUrl
+LINK_URL_MAX = 1000  # LINE's limit for a URI action
+LINK_LABEL_MAX = 40  # LINE's limit for a button label
+ALT_TEXT_MAX = 400  # LINE's limit for a flex message altText
+
+
+def media_url_problem(url: Optional[str], field: str = "image_url", limit: int = IMAGE_URL_MAX) -> Optional[str]:
+    """Why LINE would refuse this media URL, or None when it looks usable."""
+    if not url or not isinstance(url, str):
+        return f"{field} is required"
+    if not url.startswith("https://"):
+        return f"{field} must be a public https URL (LINE fetches the file itself)"
+    if len(url) > limit or any(c.isspace() for c in url):
+        return f"{field} must be at most {limit} characters with no spaces"
+    return None
 
 
 def image_url_problem(url: Optional[str]) -> Optional[str]:
     """Why LINE would refuse this image URL, or None when it looks usable."""
-    if not url or not isinstance(url, str):
-        return "image_url is required"
-    if not url.startswith("https://"):
-        return "image_url must be a public https URL (LINE fetches the image itself)"
-    if len(url) > IMAGE_URL_MAX or any(c.isspace() for c in url):
-        return "image_url must be at most 2000 characters with no spaces"
-    return None
+    return media_url_problem(url, "image_url")
+
+
+def link_message(url: str, title: str, label: str = "開啟") -> dict:
+    """A one-button flex card that opens ``url``; LINE bots cannot send files,
+    so documents go out as a link to wherever they are hosted."""
+    return {
+        "type": "flex",
+        "altText": f"{title}\n{url}"[:ALT_TEXT_MAX],
+        "contents": {
+            "type": "bubble",
+            "body": {
+                "type": "box", "layout": "vertical",
+                "contents": [{"type": "text", "text": title, "wrap": True, "weight": "bold"}],
+            },
+            "footer": {
+                "type": "box", "layout": "vertical",
+                "contents": [{
+                    "type": "button", "style": "primary",
+                    "action": {"type": "uri", "label": label[:LINK_LABEL_MAX], "uri": url},
+                }],
+            },
+        },
+    }
 
 
 @dataclass
@@ -816,29 +847,91 @@ class Engine:
         """Push one image. LINE only fetches images from a public https URL
         (JPEG/PNG, original <=10 MB, preview <=1 MB); it has no upload
         endpoint, so hosting the file is the caller's job."""
-        problem = image_url_problem(image_url) or (image_url_problem(preview_url) if preview_url else None)
+        problem = image_url_problem(image_url) or (
+            media_url_problem(preview_url, "preview_url") if preview_url else None
+        )
         if problem:
             return SendOutcome(False, error=problem)
+        message = {"type": "image", "originalContentUrl": image_url, "previewImageUrl": preview_url or image_url}
+        return await self._push_one(chat_id, message, "image", image_url, account_id, answering)
+
+    async def send_video(
+        self, chat_id: str, video_url: str, preview_url: str, *,
+        account_id: Optional[str] = None, answering: Optional[str] = None,
+    ) -> SendOutcome:
+        """Push one video (mp4, <=200 MB) with its required preview image."""
+        problem = media_url_problem(video_url, "video_url") or media_url_problem(preview_url, "preview_url")
+        if problem:
+            return SendOutcome(False, error=problem)
+        message = {"type": "video", "originalContentUrl": video_url, "previewImageUrl": preview_url}
+        return await self._push_one(chat_id, message, "video", video_url, account_id, answering)
+
+    async def send_audio(
+        self, chat_id: str, audio_url: str, duration_ms: int, *,
+        account_id: Optional[str] = None, answering: Optional[str] = None,
+    ) -> SendOutcome:
+        """Push one audio clip (m4a/mp3, <=200 MB); LINE needs its length in ms."""
+        problem = media_url_problem(audio_url, "audio_url")
+        if problem is None and (isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0):
+            problem = "duration_ms must be a positive whole number of milliseconds"
+        if problem:
+            return SendOutcome(False, error=problem)
+        message = {"type": "audio", "originalContentUrl": audio_url, "duration": duration_ms}
+        return await self._push_one(chat_id, message, "audio", audio_url, account_id, answering)
+
+    async def send_link(
+        self, chat_id: str, url: str, title: str, *, label: Optional[str] = None,
+        account_id: Optional[str] = None, answering: Optional[str] = None,
+    ) -> SendOutcome:
+        """Push a card with a title and one button that opens ``url``."""
+        problem = media_url_problem(url, "link_url", LINK_URL_MAX)
+        title = (title or "").strip()
+        if problem is None and not title:
+            problem = "link_title is required"
+        if problem:
+            return SendOutcome(False, error=problem)
+        message = link_message(url, title, (label or "").strip() or "開啟")
+        return await self._push_one(chat_id, message, "link", url, account_id, answering, text=title)
+
+    async def send_media(
+        self, chat_id: str, media: dict, *, account_id: Optional[str] = None, answering: Optional[str] = None,
+    ) -> SendOutcome:
+        """Send one ``media`` spec as parsed by the standalone API."""
+        kind = media.get("kind")
+        common = {"account_id": account_id, "answering": answering}
+        if kind == "image":
+            return await self.send_image(chat_id, media["url"], preview_url=media.get("preview_url"), **common)
+        if kind == "video":
+            return await self.send_video(chat_id, media["url"], media.get("preview_url") or "", **common)
+        if kind == "audio":
+            return await self.send_audio(chat_id, media["url"], media.get("duration_ms"), **common)
+        if kind == "link":
+            return await self.send_link(chat_id, media["url"], media.get("title") or "", label=media.get("label"), **common)
+        return SendOutcome(False, error=f"unknown media kind {kind!r}")
+
+    async def _push_one(
+        self, chat_id: str, message: dict, msg_type: str, media_ref: str,
+        account_id: Optional[str], answering: Optional[str], *, text: str = "",
+    ) -> SendOutcome:
         account = self.account_for_chat(chat_id, account_id)
         aid = account.account_id
         group = account.group(chat_id)
         if group is not None and group.mode == "shadow":
             logger.warning("[line_platform] refused to send into shadow-mode group %s", group.name)
             return SendOutcome(False, error="group is in shadow mode")
-        message = {"type": "image", "originalContentUrl": image_url, "previewImageUrl": preview_url or image_url}
         try:
             sent = await self._client(aid).push_message(chat_id, [message])
         except Exception as exc:
-            logger.error("[line_platform] image send failed: %s", exc)
+            logger.error("[line_platform] %s send failed: %s", msg_type, exc)
             return SendOutcome(False, method="push", error=str(exc))
         meta = sent[0] if sent else {}
         self.store.record_event(
             account_id=aid, chat_type="dm" if chat_id.startswith("U") else "group", chat_id=chat_id,
             user_id=answering or self._answering.get((aid, chat_id)), direction="out",
-            message_id=str(meta["id"]) if meta.get("id") else None, msg_type="image", text="",
-            media_ref=image_url,
+            message_id=str(meta["id"]) if meta.get("id") else None, msg_type=msg_type, text=text,
+            media_ref=media_ref,
         )
-        logger.info("[line_platform] sent image via push account=%s", aid)
+        logger.info("[line_platform] sent %s via push account=%s", msg_type, aid)
         return SendOutcome(True, method="push")
 
     # ------------------------------------------------------------------

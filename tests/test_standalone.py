@@ -356,6 +356,88 @@ def test_muse_reply_can_attach_an_image(tmp_path):
     store.close()
 
 
+VID = "https://pics.example.com/tour.mp4"
+AUD = "https://pics.example.com/hello.m4a"
+DOC = "https://files.example.com/itinerary.pdf"
+
+
+def test_send_api_pushes_video_audio_and_link_cards(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
+
+    async def scenario():
+        async with TestClient(TestServer(service.api_app())) as client:
+            post = lambda body: client.post("/api/v1/send", json={"group": "disney", **body}, headers=AUTH)
+            video = await post({"video_url": VID, "preview_url": IMG, "text": "船上導覽"})
+            assert (await video.json()) == {"ok": True, "method": "push+push"}
+            assert service.fake.raw[-2] == {"type": "video", "originalContentUrl": VID, "previewImageUrl": IMG}
+            assert service.fake.raw[-1]["text"] == "船上導覽"
+
+            audio = await post({"audio_url": AUD, "duration_ms": 12000})
+            assert (await audio.json())["method"] == "push"
+            assert service.fake.raw[-1] == {"type": "audio", "originalContentUrl": AUD, "duration": 12000}
+
+            link = await post({"link_url": DOC, "link_title": "郵輪行程表 PDF", "link_label": "下載"})
+            assert (await link.json())["method"] == "push"
+            card = service.fake.raw[-1]
+            assert card["type"] == "flex" and card["altText"].startswith("郵輪行程表 PDF")
+            assert card["contents"]["footer"]["contents"][0]["action"] == {"type": "uri", "label": "下載", "uri": DOC}
+
+            for bad in (
+                {"video_url": VID},                                   # video needs a preview image
+                {"video_url": "http://pics.example.com/a.mp4", "preview_url": IMG},
+                {"audio_url": AUD},                                   # audio needs its length
+                {"audio_url": AUD, "duration_ms": "12s"},
+                {"link_url": DOC},                                    # link needs a title
+                {"link_url": "http://files.example.com/a.pdf", "link_title": "x"},
+                {"link_url": DOC + "x" * 1000, "link_title": "x"},    # URI actions stop at 1000
+                {"audio_url": AUD, "duration_ms": 1, "preview_url": IMG},
+                {"image_url": IMG, "link_url": DOC, "link_title": "x"},  # one media per request
+            ):
+                assert (await post(bad)).status == 400, bad
+
+            msgs = (await (await client.get("/api/v1/messages", params={"group": "disney"}, headers=AUTH)).json())["messages"]
+            sent = [(m["type"], m.get("media_url")) for m in msgs if m["type"] in {"video", "audio", "link"}]
+            assert sent == [("video", VID), ("audio", AUD), ("link", DOC)]
+            assert next(m for m in msgs if m["type"] == "link")["text"] == "郵輪行程表 PDF"
+
+    run(scenario())
+    service.engine.store.close()
+
+
+def test_muse_reply_can_attach_a_link_card(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
+    store = service.engine.store
+
+    async def scenario():
+        await feed(service, group_event("巧可 行程表在哪？"))
+        service.engine._reply_tokens.clear()
+        async with TestClient(TestServer(service.api_app())) as client:
+            reply = await client.post(
+                "/api/v1/turns/1/reply", json={"link_url": DOC, "link_title": "行程表", "text": "在這裡"}, headers=AUTH
+            )
+            assert (await reply.json()) == {"ok": True, "method": "push+push"}
+
+    run(scenario())
+    turn = store.get_turn(1)
+    assert turn["status"] == "answered" and turn["answer"] == "在這裡" and turn["answer_image"] is None
+    assert json.loads(turn["answer_media"]) == {"kind": "link", "url": DOC, "title": "行程表"}
+    assert [m["type"] for m in service.fake.raw] == ["flex", "text"]
+    store.close()
+
+
+def test_media_is_refused_in_shadow_groups(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", mode="shadow")
+    for send in (
+        service.engine.send_video(GROUP_A, VID, IMG),
+        service.engine.send_audio(GROUP_A, AUD, 1000),
+        service.engine.send_link(GROUP_A, DOC, "行程表"),
+    ):
+        outcome = run(send)
+        assert not outcome.ok and outcome.error == "group is in shadow mode"
+    assert service.fake.raw == []
+    service.engine.store.close()
+
+
 def test_stale_muse_turns_expire(tmp_path):
     service = make_service(tmp_path, None, backend="muse")
     service.turn_ttl_s = 0

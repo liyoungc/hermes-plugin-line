@@ -103,10 +103,19 @@ systemd 範例見 `examples/line-connector.service`。資料庫在 `$LINE_CONNEC
 | `GET /api/v1/summary?group=disney` | 滾動摘要 |
 | `GET /api/v1/turns[?muse_chat=<代號>]` | 等 Muse 回答的問題（含提示詞與上下文） |
 | `POST /api/v1/turns/{id}/claim` | 領取一題（避免重複回答） |
-| `POST /api/v1/turns/{id}/reply` `{"text": "...", "image_url": "https://..."}` | 回覆到原群組；可附圖（turn 紀錄的 `answer_image`） |
-| `POST /api/v1/send` `{"group": "disney", "text": "...", "image_url": "https://...", "preview_url": "https://..."}` | 主動發訊息或圖片 |
+| `POST /api/v1/turns/{id}/reply` `{"text": "...", "image_url": "https://..."}` | 回覆到原群組；可附一個媒體（欄位同下；turn 紀錄的 `answer_media`，圖片另記 `answer_image`） |
+| `POST /api/v1/send` `{"group": "disney", "text": "...", "image_url": "https://...", "preview_url": "https://..."}` | 主動發訊息、圖片、影片、音檔或連結卡片 |
 
-圖片：`text` 與 `image_url` 至少要有一個；有圖時先送圖，`text` 當說明緊接在後。LINE 沒有上傳端點，只會自己去抓**公開 https 網址**（JPEG/PNG，原圖 ≤10 MB、預覽 ≤1 MB，網址 ≤2000 字），所以圖片要先放到公開位置；不是 https 回 400，LINE 拒收回 502。`preview_url` 省略時用原圖。`GET /api/v1/messages` 會列出巧可送出的圖片（`type: image`、`image_url`）。
+媒體：每次請求最多帶一個媒體欄位，`text` 與媒體至少要有一個；有媒體時先送媒體，`text` 當說明緊接在後。LINE 沒有上傳端點，只會自己去抓**公開 https 網址**，所以檔案要先放到公開位置；網址不是 https 或格式不對回 400，LINE 拒收回 502。
+
+| 種類 | 欄位 | LINE 的限制 |
+|---|---|---|
+| 圖片 | `image_url`，選填 `preview_url`（省略時用原圖） | JPEG/PNG，原圖 ≤10 MB、預覽 ≤1 MB，網址 ≤2000 字 |
+| 影片 | `video_url` ＋必填 `preview_url`（播放前顯示的圖） | mp4 ≤200 MB |
+| 音檔 | `audio_url` ＋必填 `duration_ms`（長度，毫秒整數） | m4a/mp3 ≤200 MB |
+| 連結卡片 | `link_url` ＋必填 `link_title`，選填 `link_label`（按鈕字，預設「開啟」，≤40 字） | 網址 ≤1000 字 |
+
+LINE 機器人不能送一般檔案（PDF、Word 等），要給檔案就放到公開網址再用連結卡片。`GET /api/v1/messages` 會列出巧可送出的媒體（`type` 為 `image`／`video`／`audio`／`link`，附 `media_url`；圖片另有 `image_url`）。
 
 訊息預設會遮蔽敏感內容；加 `redact=0` 取得原文。
 接 Muse 的群組，題目帶的回答規則和 LLM 群組不同：Muse 可以用綁定的 Side Chat 本身的記憶與資料回答，定案事實與知識庫是補充並在衝突時優先；不提供金額、訂位編號、證件號碼、聯絡方式的規則不變。所以綁定的 Side Chat 裡只放適合全群組成員知道的內容。

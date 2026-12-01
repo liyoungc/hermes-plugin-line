@@ -36,7 +36,7 @@ from aiohttp import web
 from .client import LINE_SIGNATURE_HEADER, verify_signature
 from .config import DEFAULT_PORT, LineAccount, accounts_from_extra
 from .context import Speakers, redact
-from .engine import Engine, Turn, image_url_problem
+from .engine import LINK_URL_MAX, Engine, Turn, media_url_problem
 from .store import EventRow, Store, default_data_dir
 
 logger = logging.getLogger("line_platform.standalone")
@@ -97,22 +97,59 @@ def _resolve_env(value: Any) -> str:
     return text
 
 
-def _message_fields(body: Any) -> tuple[str, Optional[str], Optional[str]]:
-    """text / image_url / preview_url from an API body; 400 when unusable."""
+MEDIA_FIELDS = ("image_url", "video_url", "audio_url", "link_url")
+
+
+def _message_fields(body: Any) -> tuple[str, Optional[dict[str, Any]]]:
+    """text plus at most one media spec (image / video / audio / link) from
+    an API body; 400 when unusable. With media, the text is sent after it."""
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(text="JSON object required")
-    text = str(body.get("text") or "").strip()
-    image_url = str(body.get("image_url") or "").strip() or None
-    preview_url = str(body.get("preview_url") or "").strip() or None
-    if not text and not image_url:
-        raise web.HTTPBadRequest(text="text or image_url is required")
-    if preview_url and not image_url:
-        raise web.HTTPBadRequest(text="preview_url needs image_url")
-    for url in (image_url, preview_url):
-        problem = image_url_problem(url) if url else None
-        if problem:
-            raise web.HTTPBadRequest(text=problem)
-    return text, image_url, preview_url
+
+    def field(name: str) -> Optional[str]:
+        return str(body.get(name) or "").strip() or None
+
+    text = field("text") or ""
+    given = [name for name in MEDIA_FIELDS if field(name)]
+    if not text and not given:
+        raise web.HTTPBadRequest(text="text or image_url/video_url/audio_url/link_url is required")
+    if len(given) > 1:
+        raise web.HTTPBadRequest(text=f"send one of {', '.join(given)} per request")
+    preview_url = field("preview_url")
+    if preview_url and (not given or given[0] not in {"image_url", "video_url"}):
+        raise web.HTTPBadRequest(text="preview_url needs image_url or video_url")
+    if not given:
+        return text, None
+    name = given[0]
+    url = field(name)
+    limit = LINK_URL_MAX if name == "link_url" else 2000
+    problem = media_url_problem(url, name, limit) or (
+        media_url_problem(preview_url, "preview_url") if preview_url else None
+    )
+    if problem:
+        raise web.HTTPBadRequest(text=problem)
+    kind = name[: -len("_url")]
+    media: dict[str, Any] = {"kind": kind, "url": url}
+    if kind in {"image", "video"} and preview_url:
+        media["preview_url"] = preview_url
+    if kind == "video" and not preview_url:
+        raise web.HTTPBadRequest(text="video_url needs preview_url (a https JPEG/PNG shown before playing)")
+    if kind == "audio":
+        duration = body.get("duration_ms")
+        if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+            raise web.HTTPBadRequest(text="audio_url needs duration_ms (a positive whole number)")
+        media["duration_ms"] = duration
+    if kind == "link":
+        title = field("link_title")
+        if not title:
+            raise web.HTTPBadRequest(text="link_url needs link_title")
+        media["title"] = title
+        if field("link_label"):
+            media["label"] = field("link_label")
+    return text, media
+
+
+_SENT_MEDIA = {"image", "video", "audio", "link"}
 
 
 class Service:
@@ -271,7 +308,8 @@ class Service:
                 "direction": row.direction,
                 "type": row.msg_type,
                 "text": redact(row.text) if redacted else row.text,
-                # Only images the bot sent carry a URL; inbound media_ref is a local path.
+                # Only media the bot sent carry a URL; inbound media_ref is a local path.
+                **({"media_url": row.media_ref} if row.direction == "out" and row.msg_type in _SENT_MEDIA else {}),
                 **({"image_url": row.media_ref} if row.direction == "out" and row.msg_type == "image" else {}),
             }
             for row in rows
@@ -364,17 +402,16 @@ class Service:
         async def reply(request: web.Request) -> web.Response:
             turn_id = int(request.match_info["turn_id"])
             body = await request.json()
-            text, image_url, preview_url = _message_fields(body)
+            text, media = _message_fields(body)
             row = store.get_turn(turn_id)
             if row is None:
                 raise web.HTTPNotFound(text="unknown turn")
             if row["status"] not in {"pending", "claimed"}:
                 return web.json_response({"error": f"turn is {row['status']}"}, status=409)
             methods = []
-            if image_url:
-                outcome = await self.engine.send_image(
-                    row["group_id"], image_url, preview_url=preview_url, account_id=row["account_id"],
-                    answering=row.get("user_id"),
+            if media:
+                outcome = await self.engine.send_media(
+                    row["group_id"], media, account_id=row["account_id"], answering=row.get("user_id"),
                 )
                 if not outcome.ok:
                     return web.json_response({"error": outcome.error}, status=502)
@@ -382,30 +419,28 @@ class Service:
             if text:
                 outcome = await self.engine.send_text(
                     row["group_id"], text, account_id=row["account_id"], answering=row.get("user_id"),
-                    quote_token=None if image_url else store.quote_token(row.get("seq")),
+                    quote_token=None if media else store.quote_token(row.get("seq")),
                 )
                 if not outcome.ok:
-                    if image_url:  # the image is already in the group; record what landed
-                        store.finish_turn(turn_id, None, image_url=image_url)
+                    if media:  # the media is already in the group; record what landed
+                        store.finish_turn(turn_id, None, media=media)
                     return web.json_response({"error": outcome.error}, status=502)
                 methods.append(outcome.method)
-            store.finish_turn(turn_id, text or None, image_url=image_url)
+            store.finish_turn(turn_id, text or None, media=media)
             return web.json_response({"ok": True, "method": "+".join(methods)})
 
         async def send(request: web.Request) -> web.Response:
             body = await request.json()
             account = self._account(request, body)
             group = self._group(account, body.get("group"))
-            text, image_url, preview_url = _message_fields(body)
+            text, media = _message_fields(body)
             methods = []
-            if image_url:
-                outcome = await self.engine.send_image(
-                    group.group_id, image_url, preview_url=preview_url, account_id=account.account_id
-                )
+            if media:
+                outcome = await self.engine.send_media(group.group_id, media, account_id=account.account_id)
                 if not outcome.ok:
                     return web.json_response({"error": outcome.error}, status=502)
                 methods.append(outcome.method)
-            if text:  # with an image, the text follows it as a caption
+            if text:  # with media, the text follows it as a caption
                 outcome = await self.engine.send_text(group.group_id, text, account_id=account.account_id)
                 if not outcome.ok:
                     return web.json_response({"error": outcome.error}, status=502)
