@@ -115,6 +115,10 @@ systemd 範例見 `examples/line-connector.service`。資料庫在 `$LINE_CONNEC
 | 音檔 | `audio_url` ＋必填 `duration_ms`（長度，毫秒整數） | m4a/mp3 ≤200 MB |
 | 連結卡片 | `link_url` ＋必填 `link_title`，選填 `link_label`（按鈕字，預設「開啟」，≤40 字） | 網址 ≤1000 字 |
 
+`link_label` 超過 40 字回 400。
+
+試跑：`/send` 與 turns reply 都可加 `"dry_run": true`，會做完全部檢查（欄位、網址、群組、turn 狀態），但什麼都不送，回 `{"ok": true, "dry_run": true, "would_send": [...]}`。驗收時請先用它，避免誤推進群組。
+
 LINE 機器人不能送一般檔案（PDF、Word 等），要給檔案就放到公開網址再用連結卡片。`GET /api/v1/messages` 會列出巧可送出的媒體（`type` 為 `image`／`video`／`audio`／`link`，附 `media_url`；圖片另有 `image_url`）。
 
 訊息預設會遮蔽敏感內容；加 `redact=0` 取得原文。

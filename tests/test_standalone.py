@@ -404,6 +404,30 @@ def test_send_api_pushes_video_audio_and_link_cards(tmp_path):
     service.engine.store.close()
 
 
+def test_long_link_labels_are_refused_and_dry_run_sends_nothing(tmp_path):
+    service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
+
+    async def scenario():
+        await feed(service, group_event("巧可 行程表在哪？"))
+        service.engine._reply_tokens.clear()
+        async with TestClient(TestServer(service.api_app())) as client:
+            post = lambda body: client.post("/api/v1/send", json={"group": "disney", **body}, headers=AUTH)
+            long = await post({"link_url": DOC, "link_title": "文件", "link_label": "字" * 41})
+            assert long.status == 400 and "link_label" in await long.text()
+            dry = await post({"link_url": DOC, "link_title": "文件", "text": "說明", "dry_run": True})
+            assert (await dry.json()) == {"ok": True, "dry_run": True, "would_send": ["link", "text"]}
+            assert (await post({"audio_url": AUD, "dry_run": True})).status == 400  # still fully checked
+            turn = await client.post(
+                "/api/v1/turns/1/reply", json={"video_url": VID, "preview_url": IMG, "dry_run": True}, headers=AUTH
+            )
+            assert (await turn.json())["would_send"] == ["video"]
+
+    run(scenario())
+    assert service.fake.raw == [] and service.engine.store.get_turn(1)["status"] == "pending"
+    assert not run(service.engine.send_link(GROUP_A, DOC, "文件", label="字" * 41)).ok
+    service.engine.store.close()
+
+
 def test_muse_reply_can_attach_a_link_card(tmp_path):
     service = make_service(tmp_path, None, backend="muse", muse_chat="side-1")
     store = service.engine.store
