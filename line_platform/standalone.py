@@ -33,9 +33,10 @@ from typing import Any, Awaitable, Callable, Optional
 import aiohttp
 from aiohttp import web
 
-from .client import LINE_SIGNATURE_HEADER, verify_signature
+from .client import LINE_SIGNATURE_HEADER, LineApiError, verify_signature
 from .config import DEFAULT_PORT, LineAccount, accounts_from_extra
 from .context import Speakers, redact
+from .drafts import DraftDesk
 from .engine import LINK_LABEL_MAX, LINK_URL_MAX, Engine, Turn, media_url_problem
 from .store import EventRow, Store, default_data_dir
 
@@ -152,6 +153,25 @@ def _message_fields(body: Any) -> tuple[str, Optional[dict[str, Any]]]:
     return text, media
 
 
+def _parse_send_at(value: Any, account: LineAccount) -> Optional[int]:
+    """ISO 8601 time (local to the account when it has no offset) -> epoch ms; None sends on approval."""
+    if value in (None, ""):
+        return None
+    try:
+        when = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        raise web.HTTPBadRequest(text="send_at must be an ISO 8601 time, e.g. 2026-12-05T09:00+08:00")
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone(timedelta(hours=account.utc_offset_hours)))
+    ms = int(when.timestamp() * 1000)
+    now = int(datetime.now(timezone.utc).timestamp() * 1000)
+    if ms <= now:
+        raise web.HTTPBadRequest(text="send_at is in the past")
+    if ms > now + 366 * 24 * 3600 * 1000:
+        raise web.HTTPBadRequest(text="send_at is more than a year away")
+    return ms
+
+
 def _dry_run(body: Any, text: str, media: Optional[dict[str, Any]]) -> Optional[web.Response]:
     """With ``"dry_run": true`` the request is fully checked but nothing is sent."""
     if body.get("dry_run") is not True:
@@ -195,6 +215,10 @@ class Service:
         )
         self._session: Optional[aiohttp.ClientSession] = None
         self._runners: list[web.AppRunner] = []
+        self.drafts = DraftDesk(self.engine)
+        self.engine.postback_handler = self.drafts.on_postback
+        self.draft_tick_s = float((config.get("drafts") or {}).get("tick_s") or 20)
+        self._ticker: Optional[asyncio.Task] = None
 
     # -- answering ----------------------------------------------------------
 
@@ -464,7 +488,73 @@ class Service:
                 methods.append(outcome.method)
             return web.json_response({"ok": True, "method": "+".join(methods)})
 
+        async def create_draft(request: web.Request) -> web.Response:
+            body = await request.json()
+            account = self._account(request, body)
+            group = self._group(account, body.get("group"))
+            text, media = _message_fields(body)
+            send_at = _parse_send_at(body.get("send_at"), account)
+            if not account.admins:
+                return web.json_response({"error": "no admin to approve drafts"}, status=409)
+            dry = _dry_run(body, text, media)
+            if dry is not None:
+                return dry
+            try:
+                draft = await self.drafts.create(
+                    account, group.group_id, text, media, send_at, str(body.get("note") or "").strip()
+                )
+            except LineApiError as exc:
+                return web.json_response({"error": f"preview to admin failed: {exc}"}, status=502)
+            return web.json_response({"draft": draft}, status=201)
+
+        async def list_drafts(request: web.Request) -> web.Response:
+            rows = store.list_drafts(request.query.get("status") or None)
+            return web.json_response({"drafts": [self.drafts.describe(r) for r in rows]})
+
+        def draft_or_404(request: web.Request) -> dict[str, Any]:
+            draft = store.get_draft(int(request.match_info["draft_id"]))
+            if draft is None:
+                raise web.HTTPNotFound(text="unknown draft")
+            return draft
+
+        async def get_draft(request: web.Request) -> web.Response:
+            return web.json_response({"draft": self.drafts.describe(draft_or_404(request))})
+
+        async def edit_draft(request: web.Request) -> web.Response:
+            draft = draft_or_404(request)
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise web.HTTPBadRequest(text="JSON object required")
+            account = self.engine.accounts[draft["account_id"]]
+            changes: dict[str, Any] = {}
+            if "text" in body or any(f in body for f in MEDIA_FIELDS):
+                changes["text"], changes["media"] = _message_fields(body)
+            if "send_at" in body:
+                changes["send_at_ms"] = _parse_send_at(body.get("send_at"), account)
+            if "note" in body:
+                changes["note"] = str(body.get("note") or "").strip()
+            if not changes:
+                raise web.HTTPBadRequest(text="nothing to change")
+            try:
+                edited = await self.drafts.edit(draft["id"], **changes)
+            except LineApiError as exc:
+                return web.json_response({"error": f"preview to admin failed: {exc}"}, status=502)
+            if edited is None:
+                return web.json_response({"error": f"draft is {draft['status']}"}, status=409)
+            return web.json_response({"draft": edited})
+
+        async def cancel_draft(request: web.Request) -> web.Response:
+            draft = draft_or_404(request)
+            if not self.drafts.cancel(draft["id"]):
+                return web.json_response({"error": f"draft is {draft['status']}"}, status=409)
+            return web.json_response({"draft": self.drafts.describe(store.get_draft(draft["id"]))})
+
         app = web.Application(middlewares=[auth], client_max_size=256 * 1024)
+        app.router.add_post("/api/v1/drafts", create_draft)
+        app.router.add_get("/api/v1/drafts", list_drafts)
+        app.router.add_get("/api/v1/drafts/{draft_id:\\d+}", get_draft)
+        app.router.add_patch("/api/v1/drafts/{draft_id:\\d+}", edit_draft)
+        app.router.add_delete("/api/v1/drafts/{draft_id:\\d+}", cancel_draft)
         app.router.add_get("/api/v1/groups", groups)
         app.router.add_post("/api/v1/groups/bind", bind)
         app.router.add_get("/api/v1/messages", messages)
@@ -495,6 +585,7 @@ class Service:
                 len(account.admins),
             )
         logger.info("[line_platform] webhook listening on %s:%d", self.host, self.port)
+        self._ticker = asyncio.ensure_future(self._tick_drafts())
         if self.api_token:
             runner = web.AppRunner(self.api_app(), access_log=None)
             await runner.setup()
@@ -504,7 +595,19 @@ class Service:
         else:
             logger.warning("[line_platform] api.token is not set; the local API is disabled")
 
+    async def _tick_drafts(self) -> None:
+        """Send approved drafts when their time comes."""
+        while True:
+            try:
+                await self.drafts.send_due()
+            except Exception as exc:  # keep ticking; one bad draft must not stop the rest
+                logger.error("[line_platform] draft scheduler failed: %s", exc, exc_info=True)
+            await asyncio.sleep(self.draft_tick_s)
+
     async def stop(self) -> None:
+        if self._ticker:
+            self._ticker.cancel()
+            self._ticker = None
         for runner in self._runners:
             await runner.cleanup()
         self._runners = []

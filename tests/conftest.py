@@ -105,7 +105,8 @@ def _render(message):
     if kind == "text":
         return message["text"]
     if kind == "flex":
-        return f"[link] {message['contents']['footer']['contents'][0]['action']['uri']}"
+        action = message["contents"]["footer"]["contents"][0]["action"]
+        return f"[link] {action['uri']}" if action["type"] == "uri" else f"[card] {message['altText']}"
     return f"[{kind}] {message.get('originalContentUrl')}"
 
 
@@ -133,7 +134,7 @@ class FakeClient:
         if self.reply_error:
             raise LineApiError("reply", self.reply_error)
         self.raw += messages
-        self.replies.append((token, [m["text"] for m in messages]))
+        self.replies.append((token, [_render(m) for m in messages]))
         return self._sent(messages)
 
     async def push_message(self, to, messages):
