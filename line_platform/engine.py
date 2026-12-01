@@ -163,6 +163,8 @@ class Engine:
         self.clients: dict[str, LineClient] = {}
         self._reply_tokens: dict[tuple[str, str], tuple[str, float]] = {}
         self._answering: dict[tuple[str, str], str] = {}
+        # (account, admin, event) -> None; set by the standalone service for drafts
+        self.postback_handler: Optional[Callable[..., Awaitable[None]]] = None
         self._chat_accounts: dict[str, str] = {}
         self._tasks: set[asyncio.Task] = set()
         self._load_group_overrides()
@@ -319,6 +321,11 @@ class Engine:
         ts_ms = int(event.get("timestamp") or time.time() * 1000)
         event_id = event.get("webhookEventId")
 
+        if etype == "postback":
+            # Only admins' own taps in a 1:1 chat count (draft approvals).
+            if chat_type == "dm" and user_id in account.admins and self.postback_handler is not None:
+                await self.postback_handler(account, user_id, event)
+            return
         if etype != "message":
             if etype in LIFECYCLE_EVENTS:
                 self.store.record_event(

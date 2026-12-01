@@ -153,6 +153,25 @@ CREATE TABLE IF NOT EXISTS turns (
     answer_media TEXT  -- JSON {kind, url, ...} of the image/video/audio/link sent with the answer
 );
 CREATE INDEX IF NOT EXISTS turns_status ON turns(status, id);
+
+-- Messages an agent drafted; nothing is sent until an admin approves it.
+CREATE TABLE IF NOT EXISTS drafts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  TEXT NOT NULL,
+    group_id    TEXT NOT NULL,
+    text        TEXT NOT NULL DEFAULT '',
+    media       TEXT,                     -- JSON {kind, url, ...} or NULL
+    send_at_ms  INTEGER,                  -- NULL: send as soon as it is approved
+    note        TEXT NOT NULL DEFAULT '', -- why the agent drafted it (shown to the admin)
+    status      TEXT NOT NULL,            -- pending | approved | sent | failed | cancelled
+    version     INTEGER NOT NULL DEFAULT 1,  -- bumped on every edit; old approval cards stop working
+    decided_by  TEXT,
+    error       TEXT,
+    created_ms  INTEGER NOT NULL,
+    updated_ms  INTEGER NOT NULL,
+    sent_ms     INTEGER
+);
+CREATE INDEX IF NOT EXISTS drafts_status ON drafts(status, send_at_ms);
 """
 
 
@@ -781,6 +800,101 @@ class Store:
                  _now_ms(), int(turn_id)),
             )
             return cur.rowcount == 1
+
+    # -- drafts -------------------------------------------------------------
+
+    def create_draft(
+        self, account_id: str, group_id: str, text: str, media: Optional[dict[str, Any]],
+        send_at_ms: Optional[int], note: str = "",
+    ) -> int:
+        now = _now_ms()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO drafts(account_id, group_id, text, media, send_at_ms, note, status, created_ms, updated_ms)"
+                " VALUES(?,?,?,?,?,?,'pending',?,?)",
+                (account_id, group_id, text, json.dumps(media, ensure_ascii=False) if media else None,
+                 send_at_ms, note, now, now),
+            )
+            return int(cur.lastrowid)
+
+    def get_draft(self, draft_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM drafts WHERE id=?", (int(draft_id),)).fetchone()
+        return self._draft(row) if row else None
+
+    def list_drafts(self, status: Optional[str] = None, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM drafts WHERE status=? ORDER BY id DESC LIMIT ?", (status, int(limit))
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [self._draft(r) for r in rows]
+
+    def edit_draft(self, draft_id: int, **changes: Any) -> bool:
+        """Change content or time; the draft goes back to pending with a new version."""
+        allowed = {"text", "media", "send_at_ms", "note"}
+        sets, values = [], []
+        for key, value in changes.items():
+            if key not in allowed:
+                raise ValueError(key)
+            if key == "media":
+                value = json.dumps(value, ensure_ascii=False) if value else None
+            sets.append(f"{key}=?")
+            values.append(value)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE drafts SET {', '.join(sets + ['status=?', 'version=version+1', 'decided_by=NULL', 'updated_ms=?'])}"
+                " WHERE id=? AND status IN ('pending','approved')",
+                (*values, "pending", _now_ms(), int(draft_id)),
+            )
+            return cur.rowcount == 1
+
+    def set_draft_status(
+        self, draft_id: int, status: str, *, expect: tuple[str, ...], version: Optional[int] = None,
+        decided_by: Optional[str] = None, error: Optional[str] = None,
+    ) -> bool:
+        """Move a draft between states only from an expected state (and version)."""
+        now = _now_ms()
+        sql = (
+            "UPDATE drafts SET status=?, updated_ms=?, decided_by=COALESCE(?, decided_by), error=?,"
+            " sent_ms=CASE WHEN ?='sent' THEN ? ELSE sent_ms END"
+            f" WHERE id=? AND status IN ({','.join('?' * len(expect))})"
+        )
+        args: list[Any] = [status, now, decided_by, error, status, now, int(draft_id), *expect]
+        if version is not None:
+            sql += " AND version=?"
+            args.append(int(version))
+        with self._lock:
+            return self._conn.execute(sql, args).rowcount == 1
+
+    def due_drafts(self, now_ms: Optional[int] = None) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM drafts WHERE status='approved' AND (send_at_ms IS NULL OR send_at_ms<=?) ORDER BY id",
+                (now_ms if now_ms is not None else _now_ms(),),
+            ).fetchall()
+        return [self._draft(r) for r in rows]
+
+    def drafts_near(self, account_id: str, group_id: str, send_at_ms: Optional[int], window_ms: int,
+                    exclude: int) -> list[int]:
+        """Other live drafts for the same group close to this send time."""
+        if send_at_ms is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM drafts WHERE account_id=? AND group_id=? AND id!=?"
+                " AND status IN ('pending','approved') AND send_at_ms BETWEEN ? AND ? ORDER BY id",
+                (account_id, group_id, int(exclude), send_at_ms - window_ms, send_at_ms + window_ms),
+            ).fetchall()
+        return [int(r["id"]) for r in rows]
+
+    @staticmethod
+    def _draft(row: sqlite3.Row) -> dict[str, Any]:
+        out = dict(row)
+        out["media"] = json.loads(out["media"]) if out.get("media") else None
+        return out
 
     def expire_turns(self, older_than_ms: int) -> int:
         with self._lock:
