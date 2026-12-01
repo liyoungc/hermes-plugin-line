@@ -149,7 +149,8 @@ CREATE TABLE IF NOT EXISTS turns (
     created_ms  INTEGER NOT NULL,
     updated_ms  INTEGER NOT NULL,
     answer      TEXT,
-    answer_image TEXT
+    answer_image TEXT,
+    answer_media TEXT  -- JSON {kind, url, ...} of the image/video/audio/link sent with the answer
 );
 CREATE INDEX IF NOT EXISTS turns_status ON turns(status, id);
 """
@@ -234,10 +235,11 @@ class Store:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self.fts_enabled = self._init_fts()
-        try:  # added after the first release; older databases lack it
-            self._conn.execute("ALTER TABLE turns ADD COLUMN answer_image TEXT")
-        except sqlite3.OperationalError:
-            pass
+        for column in ("answer_image", "answer_media"):  # added after the first release
+            try:
+                self._conn.execute(f"ALTER TABLE turns ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError:
+                pass
         self._conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
@@ -766,13 +768,17 @@ class Store:
             return cur.rowcount == 1
 
     def finish_turn(
-        self, turn_id: int, answer: Optional[str], status: str = "answered", *, image_url: Optional[str] = None
+        self, turn_id: int, answer: Optional[str], status: str = "answered", *,
+        image_url: Optional[str] = None, media: Optional[dict[str, Any]] = None,
     ) -> bool:
+        if media and media.get("kind") == "image":
+            image_url = image_url or media.get("url")
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE turns SET status=?, answer=?, answer_image=?, updated_ms=?"
+                "UPDATE turns SET status=?, answer=?, answer_image=?, answer_media=?, updated_ms=?"
                 " WHERE id=? AND status IN ('pending','claimed')",
-                (status, answer, image_url, _now_ms(), int(turn_id)),
+                (status, answer, image_url, json.dumps(media, ensure_ascii=False) if media else None,
+                 _now_ms(), int(turn_id)),
             )
             return cur.rowcount == 1
 

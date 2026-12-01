@@ -100,6 +100,15 @@ GROUP_A = "C" + "a" * 32
 GROUP_B = "C" + "b" * 32
 
 
+def _render(message):
+    kind = message["type"]
+    if kind == "text":
+        return message["text"]
+    if kind == "flex":
+        return f"[link] {message['contents']['footer']['contents'][0]['action']['uri']}"
+    return f"[{kind}] {message.get('originalContentUrl')}"
+
+
 class FakeClient:
     """Stands in for LineClient; records what would have gone to LINE."""
 
@@ -133,7 +142,7 @@ class FakeClient:
         if self.image_error and any(m["type"] == "image" for m in messages):
             raise LineApiError("push", self.image_error)
         self.raw += messages
-        self.pushes.append((to, [m.get("text") or f"[image] {m.get('originalContentUrl')}" for m in messages]))
+        self.pushes.append((to, [_render(m) for m in messages]))
         return self._sent(messages)
 
     async def get_user_profile(self, user_id):
